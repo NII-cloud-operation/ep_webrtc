@@ -23,9 +23,11 @@ class ConversationGroupManager {
     this._monologue = null;
     // Users whose conversation state is held (won't auto-transition to standby).
     this._heldUsers = new Set();
+    this._hiddenUsers = new Set();
   }
 
   handleSpeakingStateChange(userId, isSpeaking) {
+    if (this._hiddenUsers.has(userId)) return;
     const wasSpeaking = this._speakingStates.get(userId) || false;
     this._speakingStates.set(userId, isSpeaking);
     if (isSpeaking && !wasSpeaking) {
@@ -143,6 +145,7 @@ class ConversationGroupManager {
   }
 
   handleDesignation(speakerId, targetUserId) {
+    if (this._hiddenUsers.has(speakerId) || this._hiddenUsers.has(targetUserId)) return;
     // Both must not be in conversation state.
     if (this._conversationStates.get(speakerId) === 'conversation') return;
     if (this._conversationStates.get(targetUserId) === 'conversation') return;
@@ -170,6 +173,7 @@ class ConversationGroupManager {
   }
 
   setHold(userId, held) {
+    if (this._hiddenUsers.has(userId)) return;
     if (held) {
       this._heldUsers.add(userId);
       this._cancelExcitationTimer(userId);
@@ -187,7 +191,25 @@ class ConversationGroupManager {
     this._broadcastState();
   }
 
+  setHidden(userId, hidden) {
+    if (hidden === this._hiddenUsers.has(userId)) return;
+    if (hidden) {
+      this._hiddenUsers.add(userId);
+      this._clearUserState(userId);
+      this._conversationStates.set(userId, 'standby');
+    } else {
+      this._hiddenUsers.delete(userId);
+    }
+    this._broadcastState();
+  }
+
   removeUser(userId) {
+    this._hiddenUsers.delete(userId);
+    this._clearUserState(userId);
+    this._broadcastState();
+  }
+
+  _clearUserState(userId) {
     this._cancelExcitationTimer(userId);
     if (this._monologue && this._monologue.userId === userId) {
       this._cancelMonologue();
@@ -196,7 +218,6 @@ class ConversationGroupManager {
     this._speakingStates.delete(userId);
     this._conversationStates.delete(userId);
     this._removeFromGroup(userId);
-    this._broadcastState();
   }
 
   _cancelExcitationTimer(userId) {
@@ -229,6 +250,7 @@ class ConversationGroupManager {
     this._groups.clear();
     this._userGroupId.clear();
     this._heldUsers.clear();
+    this._hiddenUsers.clear();
   }
 
   broadcastState() {
@@ -251,7 +273,7 @@ class ConversationGroupManager {
     const monologue = this._monologue ? {userId: this._monologue.userId} : null;
     const held = Array.from(this._heldUsers);
     this._broadcast({
-      conversationState: {groups, states, monologue, held},
+      conversationState: {groups, states, monologue, held, hidden: [...this._hiddenUsers]},
     });
   }
 }

@@ -99,6 +99,7 @@ class LocalTracks extends EventTargetPolyfill {
       });
       this.stream.addTrack(newTrack);
     }
+    if (!oldTrack && !newTrack) return;
     this.dispatchEvent(Object.assign(new CustomEvent('trackchanged'), {oldTrack, newTrack}));
     if (oldTrack != null) {
       debug(`stopping ${kind} track ${oldTrack.id}`);
@@ -217,7 +218,7 @@ exports.rtc = new class {
 
       // Update VAD when audio track changes.
       if (this._vad && kind === 'audio') {
-        this._vad.setStream(this._localTracks.stream);
+        this._vad.setStream(document.hidden ? null : this._localTracks.stream);
       }
 
       // Update the audio/video buttons to reflect the new state.
@@ -252,6 +253,7 @@ exports.rtc = new class {
     this._conversationStates = {}; // userId -> 'conversation'|'standby'
     this._monologue = null; // {userId, active} or null
     this._heldUsers = []; // Array<userId>
+    this._hiddenUsers = [];
   }
 
   get enableDebugLogging() { return enableDebugLogging; }
@@ -362,10 +364,52 @@ exports.rtc = new class {
     $('#options-backgroundblur').on('change', async () => {
       if (this._activated) await this.updateLocalTracks({updateVideo: true});
     });
+    document.addEventListener('visibilitychange', () => this.updateVisibility());
     $(window).on('beforeunload', () => { this.hangupAll(); });
     $(window).on('unload', () => { this.hangupAll(); });
     await this.applyCallSetting();
     $rtcbox.data('initialized', true); // Help tests determine when initialization is done.
+  }
+
+  async updateVisibility() {
+    if (!this._activated || !this._selfViewButtons.video) return;
+    const hidden = document.hidden;
+    const stream = this._localTracks.stream;
+    if (hidden) {
+      for (const track of stream.getAudioTracks()) track.enabled = false;
+      if (this._selfViewButtons.beep?.enabled) {
+        this._vad.stopDummyTone();
+        this._selfViewButtons.beep.enabled = false;
+        const [mic] = stream.getAudioTracks();
+        if (mic) this._soraClient.replaceLocalTrack(mic);
+      }
+      this.freezeCamera();
+      if (this._isSpeaking) this.sendMessage(null, {speaking: false});
+      this._isSpeaking = false;
+      if (this._selfViewButtons.hold) this._selfViewButtons.hold.enabled = false;
+      this._updateSpeakingIndicator(this.getUserId(), false);
+    }
+    if (this._settings.conversationAudio?.enabled) {
+      this.sendMessage(null, {hidden});
+      this._vad?.setStream(hidden ? null : stream);
+    }
+    this._updateAllPeerVolumes();
+    if (!hidden) {
+      const updateAudio = this._selfViewButtons.audio.enabled;
+      const updateVideo = this._selfViewButtons.video.enabled && this._localTracks.videoIsDummy;
+      if (updateAudio || updateVideo) await this.updateLocalTracks({updateAudio, updateVideo});
+    }
+  }
+
+  freezeCamera() {
+    const [camera] = this._localTracks.getTracks('video');
+    if (!camera?.enabled || !this._selfViewButtons.video.enabled ||
+        this._localTracks.videoIsScreenshare || this._localTracks.videoIsDummy) return;
+    const preview = document.getElementById(getVideoId(this.getUserId()));
+    const frame = preview?.readyState >= 2 ? preview : null;
+    const [still] = this.createDummyCanvasStream(frame).getVideoTracks();
+    this._localTracks.videoIsDummy = true;
+    this._localTracks.setTrack('video', still);
   }
 
   callsAllowed() {
@@ -468,13 +512,13 @@ exports.rtc = new class {
     this._conversationStates = state.states || {};
     this._monologue = state.monologue || null;
     this._heldUsers = state.held || [];
+    this._hiddenUsers = state.hidden || [];
     debug('conversation state update:', state);
     this._updateAllPeerVolumes();
     this._updateGroupIndicators();
   }
 
   _updateAllPeerVolumes() {
-    if (!(this._settings.conversationAudio || {}).enabled) return;
     for (const userId of this._peers.keys()) {
       this._updatePeerVolume(userId);
     }
@@ -488,25 +532,28 @@ exports.rtc = new class {
   }
 
   _updatePeerVolume(userId) {
-    const ca = this._settings.conversationAudio || {};
-    if (!ca.enabled) return;
     const $video = $(`#${getVideoId(userId)}`);
     if ($video.length === 0 || $video[0].muted) return;
+    const level = this._peerVolume(userId);
+    $video[0].volume = document.hidden ? Math.min(0.2, level) : level;
+  }
+
+  _peerVolume(userId) {
+    const ca = this._settings.conversationAudio || {};
+    if (!ca.enabled) return 1;
     const suppressedLevel = ca.suppressedLevel != null ? ca.suppressedLevel : 0.2;
 
     // Before receiving group state from server, use speaking state directly.
     if (Object.keys(this._conversationStates).length === 0) {
       const isSpeaking = this._peerSpeakingState.get(userId) || false;
-      $video[0].volume = isSpeaking ? 1.0 : suppressedLevel;
-      return;
+      return isSpeaking ? 1.0 : suppressedLevel;
     }
 
     const myState = this._conversationStates[this.getUserId()] || 'standby';
 
     // Monologue: speaker is heard by everyone at standard level.
     if (this._monologue && this._monologue.userId === userId) {
-      $video[0].volume = 1.0;
-      return;
+      return 1.0;
     }
 
     let volume;
@@ -523,7 +570,7 @@ exports.rtc = new class {
         volume = suppressedLevel;
       }
     }
-    $video[0].volume = volume;
+    return volume;
   }
 
   _updateGroupIndicators() {
@@ -541,7 +588,8 @@ exports.rtc = new class {
       $indicator.attr('data-group-color', group && !isMonologue ? group.color : '');
       // Disable TALK button when either party is in conversation.
       const peerState = this._conversationStates[userId] || 'standby';
-      const canDesignate = myState !== 'conversation' && peerState !== 'conversation';
+      const canDesignate = myState !== 'conversation' && peerState !== 'conversation' &&
+          !document.hidden && !this._hiddenUsers.includes(userId);
       $container.find('.designate-btn').toggleClass('disabled', !canDesignate);
     }
   }
@@ -669,26 +717,37 @@ exports.rtc = new class {
   }
 
   async setCameraTrack(camera) {
-    if (!$('#options-backgroundblur').prop('checked')) {
-      this._localTracks.setTrack('video', camera);
-      return;
-    }
-    const fail = (err) => {
-      this._localTracks.setTrack('video', null);
-      if (err) {
-        $.gritter.add({title: html10n.get('ep_webrtc_blur_failed'), text: '', sticky: true});
-        logErrorToServer(err);
-      }
-    };
-    let blur;
-    try {
-      blur = await createBackgroundBlur(camera, fail);
-    } catch (err) {
+    if (document.hidden || !this._selfViewButtons.video.enabled) {
       camera.stop();
-      fail(err);
       return;
     }
-    this._localTracks.setTrack('video', blur.track);
+    let blur;
+    if ($('#options-backgroundblur').prop('checked')) {
+      const fail = (err) => {
+        this._selfViewButtons.video.enabled = false;
+        this.disposeDummyCanvasStream();
+        this._localTracks.setTrack('video', null);
+        if (err) {
+          $.gritter.add({title: html10n.get('ep_webrtc_blur_failed'), text: '', sticky: true});
+          logErrorToServer(err);
+        }
+      };
+      try {
+        blur = await createBackgroundBlur(camera, fail);
+      } catch (err) {
+        camera.stop();
+        fail(err);
+        return;
+      }
+      if (document.hidden || !this._selfViewButtons.video.enabled) {
+        blur.close();
+        return;
+      }
+    }
+    this.disposeDummyCanvasStream();
+    this._localTracks.videoIsDummy = false;
+    this._localTracks.videoIsScreenshare = false;
+    this._localTracks.setTrack('video', blur ? blur.track : camera);
     this._blur = blur;
   }
 
@@ -705,10 +764,12 @@ exports.rtc = new class {
     if (updateVideo) await this._trackLocks.video.lock();
     try {
       const devices = [];
-      const addAudioTrack = updateAudio && this._selfViewButtons.audio.enabled &&
+      const addAudioTrack = updateAudio && !document.hidden &&
+          this._selfViewButtons.audio.enabled &&
           !this._localTracks.stream.getAudioTracks().some((t) => t.readyState === 'live');
       if (addAudioTrack) devices.push('mic');
-      const addVideoTrack = updateVideo && this._selfViewButtons.video.enabled &&
+      const addVideoTrack = updateVideo && !document.hidden &&
+          this._selfViewButtons.video.enabled &&
           (!this._localTracks.stream.getVideoTracks().some((t) => t.readyState === 'live') ||
            this._localTracks.videoIsScreenshare || this._localTracks.videoIsDummy);
       if (addVideoTrack) devices.push('cam');
@@ -744,26 +805,35 @@ exports.rtc = new class {
               // Display but otherwise ignore the error. The button(s) will be toggled back to
               // disabled below if we failed to access the microphone/camera. The user can re-click
               // the button to try again.
+              if (!document.hidden && devices.includes('cam')) {
+                this._selfViewButtons.video.enabled = false;
+              }
+              if (devices.includes('screen')) this._selfViewButtons.screenshare.enabled = false;
               err.devices = devices;
               (async () => this.showUserMediaError(err))();
               stream = new MediaStream();
             }
             for (const track of stream.getTracks()) {
-              if (track.kind === 'video') {
-                this._localTracks.videoIsScreenshare = devices.includes('screen');
-                this._localTracks.videoIsDummy = false;
-                // dummy video stream is no longer needed
-                this.disposeDummyCanvasStream();
-              }
-              if (track.kind === 'video' && !this._localTracks.videoIsScreenshare) {
+              if (track.kind === 'video' && !devices.includes('screen')) {
                 await this.setCameraTrack(track);
               } else {
+                if (track.kind === 'video') {
+                  if (!this._selfViewButtons.screenshare.enabled) {
+                    track.stop();
+                    continue;
+                  }
+                  this.disposeDummyCanvasStream();
+                  this._localTracks.videoIsDummy = false;
+                  this._localTracks.videoIsScreenshare = true;
+                } else if (document.hidden) {
+                  track.enabled = false;
+                }
                 this._localTracks.setTrack(track.kind, track);
               }
             }
           }));
       const [current] = this._localTracks.getTracks('video');
-      if (updateVideo && current && !this._localTracks.videoIsScreenshare &&
+      if (updateVideo && !document.hidden && current && !this._localTracks.videoIsScreenshare &&
           !this._localTracks.videoIsDummy && this._selfViewButtons.video.enabled &&
           Boolean(this._blur) !== $('#options-backgroundblur').is(':checked')) {
         const camera = (this._blur ? this._blur.camera : current).clone();
@@ -775,11 +845,11 @@ exports.rtc = new class {
         for (const track of this._localTracks.stream.getAudioTracks()) {
           // Re-check the state of the button because the user might have clicked it while
           // getUserMedia() was running.
-          track.enabled = this._selfViewButtons.audio.enabled;
+          track.enabled = !document.hidden && this._selfViewButtons.audio.enabled;
         }
         const hasAudio = this._localTracks.stream.getAudioTracks().some(
             (t) => t.enabled && t.readyState === 'live');
-        this._selfViewButtons.audio.enabled = hasAudio;
+        if (!document.hidden) this._selfViewButtons.audio.enabled = hasAudio;
       }
       if (updateVideo) {
         for (const track of this._localTracks.stream.getVideoTracks()) {
@@ -789,11 +859,6 @@ exports.rtc = new class {
             ? this._selfViewButtons.screenshare.enabled : this._selfViewButtons.video.enabled;
         }
         if (this._blur) this._blur.camera.enabled = this._blur.track.enabled;
-        const hasVideo = this._localTracks.stream.getVideoTracks().some(
-            (t) => t.enabled && t.readyState === 'live');
-        this._selfViewButtons.video.enabled = hasVideo && !this._localTracks.videoIsScreenshare;
-        this._selfViewButtons.screenshare.enabled =
-            hasVideo && this._localTracks.videoIsScreenshare;
       }
     } finally {
       if (updateVideo) this._trackLocks.video.unlock();
@@ -810,27 +875,33 @@ exports.rtc = new class {
     this._trackLocks.video.unlock();
     // For most browsers, autoplay with audio is allowed if the user grants access to the camera or
     // microphone, so unmuting auto-muted videos is likely to succeed.
-    await this.unmuteAndPlayAll();
+    if (!document.hidden) await this.unmuteAndPlayAll();
   }
 
-  createDummyCanvasStream() {
+  createDummyCanvasStream(frame = null) {
     if (!this._dummyCanvasStream) {
       this._dummyCanvas = document.createElement('canvas');
-      const canvasWidth = 160;
-      const canvasHeight = 120;
+      const canvasWidth = frame ? frame.videoWidth : 160;
+      const canvasHeight = frame ? frame.videoHeight : 120;
       this._dummyCanvas.width = canvasWidth;
       this._dummyCanvas.height = canvasHeight;
       const ctx = this._dummyCanvas.getContext('2d');
       ctx.fillStyle = '#000000';
       ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+      if (frame) {
+        ctx.drawImage(frame, 0, 0);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+        ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+      }
+      // Keep the SFU's low simulcast layer active so late subscribers can receive the still.
+      const pixels = ctx.getImageData(0, 0, canvasWidth, canvasHeight);
+      const fps = frame ? 5 : 1;
+      this._dummyCanvasStream = this._dummyCanvas.captureStream(fps);
+      const [track] = this._dummyCanvasStream.getVideoTracks();
       this._dummyCanvasTimerId = setInterval(() => {
-        if (this._dummyCanvas) {
-          const ctx = this._dummyCanvas.getContext('2d');
-          ctx.fillStyle = '#000000';
-          ctx.fillRect(0, 0, this._dummyCanvas.width, this._dummyCanvas.height);
-        }
-      }, 1000);
-      this._dummyCanvasStream = this._dummyCanvas.captureStream(1);
+        ctx.putImageData(pixels, 0, 0);
+        track.requestFrame?.();
+      }, 1000 / fps);
     }
     return this._dummyCanvasStream;
   }
@@ -873,7 +944,8 @@ exports.rtc = new class {
                 this._updateLevelMeter(rms);
               });
             }
-            this._vad.setStream(this._localTracks.stream);
+            this.sendMessage(null, {hidden: document.hidden});
+            this._vad.setStream(document.hidden ? null : this._localTracks.stream);
           }
           // initialize sora client
           this._soraClient = new SoraClient(
@@ -948,6 +1020,7 @@ exports.rtc = new class {
     this._conversationStates = {};
     this._monologue = null;
     this._heldUsers = [];
+    this._hiddenUsers = [];
     this.hangupAll();
     this.setStream(this.getUserId(), null);
     const $rtcbox = $('#rtcbox');
@@ -990,7 +1063,10 @@ exports.rtc = new class {
     if ($video.length === 0) $video = this.addInterface(userId, isLocal);
     // Avoid flicker by checking if .srcObject already equals stream.
     if ($video[0].srcObject !== stream) $video[0].srcObject = stream;
-    if (!isLocal) this._updatePeerVolume(userId);
+    if (!isLocal) {
+      this._updatePeerVolume(userId);
+      if (this._settings.conversationAudio?.enabled) this._updateGroupIndicators();
+    }
     await this.playVideo($video);
   }
 
@@ -1185,6 +1261,7 @@ exports.rtc = new class {
           .appendTo($videoContainer);
       addAsyncEventHandlers($designateBtn, {
         click: async () => {
+          if (document.hidden || this._hiddenUsers.includes(userId)) return;
           const peerState = this._conversationStates[userId];
           if (peerState === 'conversation') return;
           const myState = this._conversationStates[this.getUserId()];
@@ -1242,6 +1319,7 @@ exports.rtc = new class {
       this._selfViewButtons.beep.enabled = false;
       addAsyncEventHandlers($beepBtn, {
         click: async () => {
+          if (document.hidden) return;
           const newBeeping = !this._selfViewButtons.beep.enabled;
           this._selfViewButtons.beep.enabled = newBeeping;
           if (!this._vad) {

@@ -6,7 +6,7 @@ require('eslint-config-etherpad/patch/modern-module-resolution');
 module.exports = {
   root: true,
   extends: 'etherpad/plugin',
-  overrides: [{files: ['static/js/backgroundBlur.js'], parserOptions: {ecmaVersion: 2020}}],
+  overrides: [{files: ['static/js/backgroundBlur.js', 'static/js/index.js'], parserOptions: {ecmaVersion: 2020}}],
   ignorePatterns: [
     '/static/js/adapter.js',
   ],

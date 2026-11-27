@@ -24,6 +24,8 @@ class VoiceActivityDetector extends EventTargetPolyfill {
 
   setStream(stream) {
     this._disconnect();
+    this._isSpeaking = false;
+    this._silenceStartTime = null;
     if (!stream || stream.getAudioTracks().length === 0) return;
     if (!this._audioContext || this._audioContext.state === 'closed') {
       this._audioContext = new AudioContext();
