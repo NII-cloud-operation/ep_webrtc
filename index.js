@@ -151,6 +151,9 @@ const handleRTCMessage = async (socket, payload) => {
   // Conversation audio group management (only when enabled).
   const caEnabled = (settings.conversationAudio || {}).enabled;
   if (caEnabled) {
+    if (typeof payload.data?.hidden === 'boolean') {
+      _getOrCreateGroupManager(padId).setHidden(userId, payload.data.hidden);
+    }
     // Intercept speaking state messages for server-side group management.
     if (payload.data && payload.data.speaking !== undefined) {
       const mgr = _getOrCreateGroupManager(padId);

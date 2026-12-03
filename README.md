@@ -40,6 +40,18 @@ On iPad, this feature requires iPadOS 18.4 or later.
 When you switch to another app, screen-on mode is released. It resumes when
 you return to the pad; if prompted again, select **OK**.
 
+## Calls in background tabs
+
+When you switch tabs or minimize the pad, you can still hear the call at up to
+20% volume. Your microphone goes silent and your camera stops. Others see your
+last camera frame with a white overlay, including anyone who joins later.
+Screen sharing continues. In conversation audio mode, hiding the pad releases
+HOLD and makes you unavailable for TALK until you return.
+
+Returning to the pad restores your microphone and camera choices. Clicking
+another window while the pad remains visible keeps the call active. If two
+pads are visible and both microphones are on, both pads receive your voice.
+
 ## Settings
 
 ### Plugin On/Off
